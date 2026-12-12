@@ -113,6 +113,91 @@ export const Config: Schema<ConfigShape> = z.object({
   installPrompt: z.boolean().default(true).volatile(),
 }) as Schema<ConfigShape>
 
+const QUERY_DEBOUNCE_MS = 80
+const CACHE_TTL_MS = 1200
+const EMPTY_CACHE_TTL_MS = 400
+const MAX_CACHE_ENTRIES = 256
+
+interface PendingQuery {
+  timer: ReturnType<typeof setTimeout>
+  signal: AbortSignal
+  onAbort: () => void
+  resolve: () => void
+  reject: (reason?: unknown) => void
+}
+
+interface CacheEntry {
+  rows: Candidate[]
+  expiresAt: number
+}
+
+function createDebouncedQueries() {
+  const pending = new Map<string, PendingQuery>()
+  return function debounced(channel: string, signal: AbortSignal): Promise<void> {
+    const previous = pending.get(channel)
+    if (previous !== undefined) {
+      clearTimeout(previous.timer)
+      previous.signal.removeEventListener('abort', previous.onAbort)
+      previous.reject(new DOMException('debounced', 'AbortError'))
+      pending.delete(channel)
+    }
+    return new Promise<void>((resolve, reject) => {
+      const entry = {
+        timer: undefined as unknown as ReturnType<typeof setTimeout>,
+        signal,
+        onAbort: () => {
+          if (pending.get(channel) === entry) {
+            clearTimeout(entry.timer)
+            pending.delete(channel)
+          }
+          reject(signal.reason instanceof Error ? signal.reason : new DOMException('aborted', 'AbortError'))
+        },
+        resolve,
+        reject,
+      }
+      entry.timer = setTimeout(() => {
+        if (pending.get(channel) === entry) pending.delete(channel)
+        signal.removeEventListener('abort', entry.onAbort)
+        if (signal.aborted) {
+          reject(signal.reason instanceof Error ? signal.reason : new DOMException('aborted', 'AbortError'))
+          return
+        }
+        resolve()
+      }, QUERY_DEBOUNCE_MS)
+      signal.addEventListener('abort', entry.onAbort, { once: true })
+      pending.set(channel, entry)
+    })
+  }
+}
+
+function createQueryCache() {
+  const cache = new Map<string, CacheEntry>()
+  return {
+    get(key: string): Candidate[] | undefined {
+      const entry = cache.get(key)
+      if (entry === undefined) return undefined
+      if (entry.expiresAt <= Date.now()) {
+        cache.delete(key)
+        return undefined
+      }
+      cache.delete(key)
+      cache.set(key, entry)
+      return entry.rows
+    },
+    set(key: string, rows: Candidate[]): void {
+      cache.delete(key)
+      cache.set(key, {
+        rows,
+        expiresAt: Date.now() + (rows.length === 0 ? EMPTY_CACHE_TTL_MS : CACHE_TTL_MS),
+      })
+      while (cache.size > MAX_CACHE_ENTRIES) cache.delete(cache.keys().next().value!)
+    },
+    clear(): void {
+      cache.clear()
+    },
+  }
+}
+
 /** Per-agent query state, discarded when the plugin unloads. */
 interface AgentState {
   /** Root the cached client was built for. */
@@ -141,6 +226,9 @@ export class EverythingFileReferenceService extends FileReferenceService {
   private readonly settings: ConfigShape
   private readonly states = new WeakMap<Agent, AgentState>()
   private readonly prompts = new Map<Agent, { dispose(): Promise<void> }>()
+  private readonly debounce = createDebouncedQueries()
+  private readonly cache = createQueryCache()
+  private cacheSettings = ''
 
   /**
    * Whether the `find_files` tool is registered, which is what decides if the
@@ -227,16 +315,52 @@ export class EverythingFileReferenceService extends FileReferenceService {
    */
   override async list(agent: Agent, query: string, signal: AbortSignal): Promise<Candidate[]> {
     if (signal.aborted) return []
+    const cacheSettings = JSON.stringify([
+      this.live('esCommand'),
+      this.live('maxResults'),
+      this.live('maxCandidates'),
+      this.live('timeoutMs'),
+      this.live('deadlineMs'),
+      this.live('excludedDirectories'),
+      this.live('excludeInQuery'),
+      this.live('excludeFilePatterns'),
+      this.live('fuzzyFallback'),
+      this.live('extraPathDirectories'),
+    ])
+    if (cacheSettings !== this.cacheSettings) {
+      this.cacheSettings = cacheSettings
+      this.cache.clear()
+    }
+    const normalized = query.replaceAll('\\', '/')
+    let cwd: string
+    try {
+      cwd = normalizeRoot(await this.ctx.workingDirectory.ensure(agent, signal))
+    } catch (error) {
+      this.ctx.logger?.warn?.(`dsh-at-file-everything: query failed: ${describe(error)}`)
+      return []
+    }
+    if (signal.aborted) return []
+    const cacheKey = JSON.stringify([agent, cwd, cacheSettings, normalized])
+    const cached = this.cache.get(cacheKey)
+    if (cached !== undefined) return cached
+    const debounceChannel = JSON.stringify([agent, cwd, cacheSettings])
+    try {
+      await this.debounce(debounceChannel, signal)
+    } catch {
+      return []
+    }
+    if (signal.aborted) return []
+    const settled = this.cache.get(cacheKey)
+    if (settled !== undefined) return settled
     try {
       const state = await this.stateFor(agent, signal)
       if (state === undefined || signal.aborted) return []
-
-      const normalized = query.replaceAll('\\', '/')
       const slash = normalized.lastIndexOf('/')
-      if (normalized === '' || slash >= 0) {
-        return await this.listDirectory(state, normalized.slice(0, slash + 1), normalized.slice(slash + 1), signal)
-      }
-      return await this.listWorkspace(state, normalized, signal)
+      const rows = normalized === '' || slash >= 0
+        ? await this.listDirectory(state, normalized.slice(0, slash + 1), normalized.slice(slash + 1), signal)
+        : await this.listWorkspace(state, normalized, signal)
+      if (!signal.aborted) this.cache.set(cacheKey, rows)
+      return rows
     } catch (error) {
       this.ctx.logger?.warn?.(`dsh-at-file-everything: query failed: ${describe(error)}`)
       return []
